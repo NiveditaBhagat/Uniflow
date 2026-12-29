@@ -25,8 +25,12 @@ from app.models.users import User
 from app.providers.bitbucket.bitbucket_outh import BitbucketProvider
 from app.providers.github.github_oauth import GitHubProvider
 # from app.providers.gitlab.oauth import GitLabProvider
+from app.schemas.integration_schema import IntegrationOut
+from app.services.integration_service import ReconnectRequired
 from app.services.oauth_state_service import consume_state, create_state
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.services.sync_services import import_activity, import_repos
 
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
@@ -143,3 +147,77 @@ async def callback(
     # if FRONTEND_URL:
     #     return RedirectResponse(f"{FRONTEND_URL}/settings/integrations?connected={provider.value}")
     return {"message": f"{provider.value} connected", "username": account["username"]}
+
+
+
+
+@router.get("", response_model=list[IntegrationOut])
+async def list_integrations(db: db_dependency, current_user: user_dependency):
+    print("current-user&&&& ",current_user.id)
+    result = await db.execute(
+        select(Integration)
+        .where(Integration.user_id == current_user.id)
+        .order_by(Integration.created_at)
+    )
+    return result.scalars().all()
+
+
+@router.delete("/{integration_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def disconnect_integration(
+    integration_id: uuid.UUID,
+    db: db_dependency,
+    current_user: user_dependency,
+):
+    result = await db.execute(
+        select(Integration).where(
+            Integration.id == integration_id,
+            Integration.user_id == current_user.id,
+        )
+    )
+    integration = result.scalar_one_or_none()
+    if not integration:
+        raise HTTPException(status_code=404, detail="Integration not found")
+
+    await db.delete(integration)
+    await db.commit()
+
+
+# @router.post("/{integration_id}/sync/repos")
+# async def sync_repos(integration_id: uuid.UUID, db: db_dependency, current_user: user_dependency):
+#     result = await db.execute(
+#         select(Integration).where(
+#             Integration.id == integration_id,
+#             Integration.user_id == current_user.id,
+#         )
+#     )
+#     integration = result.scalar_one_or_none()
+#     if not integration or integration.provider != Provider.GITHUB:
+#         raise HTTPException(status_code=404, detail="GitHub integration not found")
+#     try:
+#         count = await import_github_repos(db, integration)
+#     except ReconnectRequired:
+#         raise HTTPException(status_code=409, detail="Reconnect required")
+#     except httpx.HTTPError:
+#         raise HTTPException(status_code=502, detail="GitHub request failed")
+#     return {"imported": count}
+
+
+@router.post("/{integration_id}/sync")
+async def sync_all(integration_id: uuid.UUID, db: db_dependency, current_user: user_dependency):
+    result = await db.execute(
+        select(Integration).where(
+            Integration.id == integration_id,
+            Integration.user_id == current_user.id,
+        )
+    )
+    integration = result.scalar_one_or_none()
+    if not integration:
+        raise HTTPException(status_code=404, detail="Integration not found")
+    try:
+        repo_count = await import_repos(db, integration)
+        activity = await import_activity(db, integration)
+    except ReconnectRequired:
+        raise HTTPException(status_code=409, detail="Reconnect required")
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Request failed")
+    return {"repositories": repo_count, **activity}
